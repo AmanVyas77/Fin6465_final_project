@@ -1,0 +1,828 @@
+#!/usr/bin/env python3
+"""FIN6465 consolidated diagnostic model, source commit 984a75a.
+
+Offline: reads the committed exports, requires only numpy and pandas.
+Default diagnostic mode continues AFTER recording input failures; it never plugs
+cash or changes tolerances. Its outputs are exploratory, not submission-ready.
+Use --mode strict to retain MP5's fail-fast behavior. Exit 2 = failed diagnostics.
+All retained notebook functions below are copied verbatim with cell attribution.
+"""
+from __future__ import annotations
+import argparse
+import hashlib
+import json
+from pathlib import Path
+from datetime import datetime, timezone
+import uuid
+import sys
+import numpy as np
+import pandas as pd
+
+ATOL = 1e-6
+DAYS = 365
+MIN_QUARTERS = 20
+SCENARIO = "base"
+UNITS = "USD millions"
+SOURCE_COMMIT = "984a75ac735731f386bd361f20b2866632a5b814"
+
+
+# SOURCE: FIN6465_MP1_Parra_Sophia.ipynb, code cell 6 (zero-based)
+def calculate_npv(cash_flows, discount_rate):
+    """Return the net present value of a list of cash flows.
+
+    Parameters
+    ----------
+    cash_flows : list of float
+        Cash flows at t = 0, 1, 2, ... (t = 0 is today; outflows negative).
+    discount_rate : float
+        Per-period discount rate as a decimal (0.08 = 8%), matching the cash-flow frequency.
+
+    Returns
+    -------
+    float
+    """
+    npv = 0.0
+    for t, cf in enumerate(cash_flows):     # t = 0, 1, 2, ...
+        npv += cf / (1 + discount_rate) ** t
+    return npv
+
+
+# SOURCE: FIN6465_MP1_Parra_Sophia.ipynb, code cell 14 (zero-based)
+def enterprise_value_dcf(fcf_forecast, discount_rate, terminal_growth):
+    """Simplified enterprise DCF with a Gordon growth terminal value.
+
+    Parameters
+    ----------
+    fcf_forecast : list of float
+        FCF for years 1..T (the first value is discounted one period).
+    discount_rate : float
+        Annual discount rate r (decimal).
+    terminal_growth : float
+        Long-run growth rate g (decimal); must be below r.
+
+    Returns
+    -------
+    dict with keys: 'pv_fcf', 'terminal_value', 'pv_terminal', 'enterprise_value', 'tv_share'
+    """
+    r, g = discount_rate, terminal_growth
+   
+    assert r > g, f"Discount rate ({r}) must exceed terminal growth ({g})"
+    # 1) Present value of the forecast-period FCFs (year 1 is discounted one period)
+    pv_fcf = 0.0
+    for t, fcf in enumerate(fcf_forecast, start=1):
+        pass  # TODO: add the PV of this year's FCF to pv_fcf
+        pv_fcf += fcf / (1 + r) ** t
+
+    # 2) Terminal value at year T and its present value
+    T = len(fcf_forecast)
+    terminal_value = fcf_forecast[-1] * (1 + g) / (r - g)  
+    pv_terminal = terminal_value / (1+r) ** T     
+
+    # 3) Enterprise value and the terminal value's share of it
+    enterprise_value = pv_fcf + pv_terminal 
+    tv_share = pv_terminal / enterprise_value         
+
+    return {"pv_fcf": pv_fcf, "terminal_value": terminal_value, "pv_terminal": pv_terminal,
+            "enterprise_value": enterprise_value, "tv_share": tv_share}
+
+
+# SOURCE: FIN6465_MP2_D'Antonio_Caleb-2.ipynb, code cell 7 (zero-based)
+def quarterly_frame(df, scale=1.0):
+    """Return an FMP quarterly statement sorted oldest -> newest, indexed by labels like 'FY2025Q3'.
+
+    Adds three columns: fiscal_year (int), fiscal_q (1-4) and period_end (Timestamp).
+    Numeric columns are divided by `scale` (1e6 -> USD millions); ratios such as EPS are not
+    special-cased, so divide only the statements you need in dollars.
+    """
+    out = df.copy()
+    if "fiscalYear" in out.columns:
+        fy = out["fiscalYear"].astype(int)
+    else:
+        fy = pd.to_datetime(out["date"]).dt.year
+    q = out["period"].astype(str).str.upper().str.replace("Q", "", regex=False)
+    if not q.isin(["1", "2", "3", "4"]).all():
+        raise ValueError("Expected period values Q1-Q4. Did you call fmp_get(..., period='quarter')?")
+    out["fiscal_year"] = fy.values
+    out["fiscal_q"] = q.astype(int).values
+    out["period_end"] = pd.to_datetime(out["date"]).values
+    out = out.sort_values(["fiscal_year", "fiscal_q"])
+    out.index = [f"FY{y}Q{qq}" for y, qq in zip(out["fiscal_year"], out["fiscal_q"])]
+    keep = {"fiscal_year", "fiscal_q", "period_end"}
+    num = [c for c in out.columns if c not in keep and pd.api.types.is_numeric_dtype(out[c])]
+    out[num] = out[num] / scale
+    return out
+
+
+# SOURCE: FIN6465_MP2_D'Antonio_Caleb-2.ipynb, code cell 7 (zero-based)
+def check_quarters(q, min_quarters=MIN_QUARTERS):
+    """PASS/FAIL detail for the quarterly coverage rule: enough quarters, unique, no gaps."""
+    n = len(q)
+    unique = q.index.is_unique
+    seq = q["fiscal_year"] * 4 + q["fiscal_q"]
+    no_gaps = bool((seq.diff().dropna() == 1).all())
+    passed = (n >= min_quarters) and unique and no_gaps
+    detail = f"{n} quarters ({q.index[0]} to {q.index[-1]}); unique={unique}; consecutive={no_gaps}"
+    return passed, detail
+
+
+# SOURCE: FIN6465_MP2_D'Antonio_Caleb-2.ipynb, code cell 7 (zero-based)
+def ttm(series):
+    """Trailing-twelve-month sum of a quarterly FLOW series (NaN until four quarters exist)."""
+    return series.rolling(4).sum()
+
+
+# SOURCE: FIN6465_MP2_D'Antonio_Caleb-2.ipynb, code cell 7 (zero-based)
+def to_fiscal_years(q, flow_cols=(), stock_cols=()):
+    """Aggregate quarters to complete fiscal years: flows are summed, stocks use the Q4 value.
+
+    Only fiscal years with all four quarters are returned, so a partial current year is dropped.
+    """
+    complete = q.groupby("fiscal_year")["fiscal_q"].nunique()
+    years = complete[complete == 4].index
+    qq = q[q["fiscal_year"].isin(years)]
+    parts = []
+    if flow_cols:
+        parts.append(qq.groupby("fiscal_year")[list(flow_cols)].sum())
+    if stock_cols:
+        parts.append(qq[qq["fiscal_q"] == 4].set_index("fiscal_year")[list(stock_cols)])
+    out = pd.concat(parts, axis=1)
+    out.index.name = "fiscal_year"
+    return out
+
+
+# SOURCE: FIN6465_MP3_Vyas_Aman.ipynb, code cell 26 (zero-based)
+LINES = ['revenue', 'cogs', 'gross_profit', 'sga', 'rnd', 'other_opex', 'ebit', 'da', 'ebitda',
+         'net_interest', 'other_nonop', 'ebt', 'tax', 'net_income']
+
+
+# SOURCE: FIN6465_MP3_Vyas_Aman.ipynb, code cell 26 (zero-based)
+def forecast_income_statement(last_revenue, first_year, growth, cogs_pct, sga_pct, rnd_pct,
+                              other_pct, da_pct, net_interest, other_nonop, tax_rate):
+    """Annual driver model, with consolidated net income and no tax benefit on losses."""
+    growth = np.asarray(growth, dtype=float)
+    costs = np.asarray([cogs_pct, sga_pct, rnd_pct, other_pct, da_pct], dtype=float)
+    if growth.ndim != 1 or not len(growth) or not np.isfinite(growth).all() or (growth <= -1).any():
+        raise ValueError('Growth must be a nonempty finite vector with each value > -100%.')
+    if not np.isfinite(last_revenue) or last_revenue <= 0:
+        raise ValueError('Starting revenue must be positive.')
+    if not np.isfinite(costs).all() or (costs < 0).any() or (costs > 1).any():
+        raise ValueError('Forecast cost ratios must be finite decimals between zero and one.')
+    if not np.isfinite([net_interest, other_nonop, tax_rate]).all() or not 0 <= tax_rate <= 1:
+        raise ValueError('Invalid interest, other income, or tax rate.')
+    rows = {}
+    revenue = float(last_revenue)
+    for i, g in enumerate(growth):
+        year = int(first_year) + i
+        revenue *= 1 + g
+        cogs = revenue * cogs_pct
+        gross_profit = revenue - cogs
+        sga, rnd, other_opex = revenue * sga_pct, revenue * rnd_pct, revenue * other_pct
+        ebit = gross_profit - sga - rnd - other_opex
+        da = revenue * da_pct
+        ebitda = ebit + da
+        ebt = ebit - net_interest + other_nonop
+        tax = max(ebt, 0) * tax_rate
+        rows[year] = dict(zip(LINES, [revenue, cogs, gross_profit, sga, rnd, other_opex,
+            ebit, da, ebitda, net_interest, other_nonop, ebt, tax, ebt - tax]))
+    out = pd.DataFrame.from_dict(rows, orient='index')[LINES]
+    out.index.name = 'fiscal_year'
+    return out
+
+
+# SOURCE: FIN6465_MP4_Parra_Sophia.ipynb, code cell 19 (zero-based)
+DSO = 105.0
+
+
+# SOURCE: FIN6465_MP4_Parra_Sophia.ipynb, code cell 19 (zero-based)
+DIO = 4.0
+
+
+# SOURCE: FIN6465_MP4_Parra_Sophia.ipynb, code cell 19 (zero-based)
+DPO = 39.0
+
+
+# SOURCE: FIN6465_MP4_Parra_Sophia.ipynb, code cell 19 (zero-based)
+DEFERRED_PCT_REVENUE = 0.08
+
+
+# SOURCE: FIN6465_MP4_Parra_Sophia.ipynb, code cell 19 (zero-based)
+CAPEX_PCT_REVENUE = 0.025
+
+
+# SOURCE: FIN6465_MP4_Parra_Sophia.ipynb, code cell 19 (zero-based)
+PAYOUT_RATIO = 0.065
+
+
+# SOURCE: FIN6465_MP4_Parra_Sophia.ipynb, code cell 19 (zero-based)
+INTEREST_RATE = 0.040
+
+
+# ADDED (Sophia, MP4 follow-up): depreciation / amortization split.
+# Amortization = Quanta's own estimated future amortization of intangibles held at 12/31/2025.
+# SOURCE: Quanta Services FY2025 Form 10-K, Note 7 "Other Intangible Assets" (USD thousands / 1,000).
+# Covers existing intangibles only; amortization of FUTURE acquisitions is not included.
+AMORTIZATION_SCHEDULE_10K = {2026: 623.128, 2027: 541.168, 2028: 429.002, 2029: 274.067, 2030: 260.335}
+# (thereafter 775.488; total subject to amortization 2,903.188; + 3.000 non-amortized engineering license)
+
+# Fallback only, used if a schedule year is missing: share of D&A from the MP4 notebook notes.
+AMORT_SHARE_OF_DA = 498.0 / (498.0 + 351.0)
+
+# FY2025 other intangible assets, net (same 10-K note): 2,903.188 amortizable + 3.000 license.
+OPENING_INTANGIBLES_FALLBACK = 2906.188
+
+
+# SOURCE: FIN6465_MP5_D'Antonio_Caleb.ipynb, code cell 9 (zero-based)
+DRIVERS = {
+    "dso": 105.0,                   # receivables incl. contract assets; Q4 mean 105.6
+    "dio": 4.5,                     # Q4 mean 3.8, rising trend to 5.5 in FY2025
+    "dpo": 38.5,                    # Q4 mean 38.5
+    "deferred_pct_revenue": 0.10,   # contract liabilities / revenue; between Q4 mean 8.2% and FY2025 11.5%
+    "capex_pct_revenue": 0.030,     # top of 2.1-3.0% historical range
+    "payout_ratio": 0.06,           # dividends / net income; FY2024-FY2025 5.9-6.0%
+    "interest_rate": 0.048,         # on total debt incl. operating leases; FY2025 4.8%
+    "borrowings": [0.0] * 5,        # gross new debt by forecast year (positive magnitudes)
+    "repayments": [0.0] * 5,        # gross debt repaid by forecast year (positive magnitudes)
+    "equity_issued": [0.0] * 5,
+    "equity_repurchased": [0.0] * 5,
+}
+
+
+# SOURCE: FIN6465_MP5_D'Antonio_Caleb.ipynb, code cell 14 (zero-based)
+IS_COLS = {"revenue": "revenue", "cogs": "cogs", "ebit": "ebit", "da": "da",
+           "ebt": "ebt", "tax": "tax", "net_income": "net_income"}
+
+
+# SOURCE: FIN6465_MP5_D'Antonio_Caleb.ipynb, code cell 14 (zero-based)
+BS_ASSETS_EX_CASH = ["ar", "inventory", "other_current_assets", "ppe_net", "intangibles", "other_noncurrent_assets"]
+# CHANGED (Sophia): "intangibles" added; other_noncurrent_assets now excludes it (see split_opening_intangibles).
+
+
+# SOURCE: FIN6465_MP5_D'Antonio_Caleb.ipynb, code cell 14 (zero-based)
+BS_LIABILITIES = ["ap", "deferred_revenue", "other_current_liabilities", "debt", "other_noncurrent_liabilities"]
+
+
+# SOURCE: FIN6465_MP5_D'Antonio_Caleb.ipynb, code cell 14 (zero-based)
+BS_EQUITY = ["retained_earnings", "other_equity"]
+
+
+# SOURCE: FIN6465_MP5_D'Antonio_Caleb.ipynb, code cell 14 (zero-based)
+def check_opening_balance(opening_bs, atol=ATOL):
+    """Opening balance sheet must balance before anything is rolled forward."""
+    gap = (opening_bs[["cash"] + BS_ASSETS_EX_CASH].sum() - opening_bs[BS_LIABILITIES].sum()
+           - opening_bs[BS_EQUITY].sum())
+    if abs(gap) >= atol:
+        raise ValueError(f"Opening balance sheet (FY{opening_bs.name}) is off by {gap:.6f}. "
+                         "Load an unrounded Week 4 export; do not plug the difference.")
+    return gap
+
+
+# SOURCE: FIN6465_MP5_D'Antonio_Caleb.ipynb, code cell 14 (zero-based)
+def prepare_income_statement(is_forecast):
+    """Step 1: standardize the Week 3 income statement and check the year index."""
+    missing = [c for c in IS_COLS.values() if c not in is_forecast.columns]
+    if missing:
+        raise KeyError(f"Edit IS_COLS: {missing} not in {list(is_forecast.columns)}")
+    is_ = is_forecast[list(IS_COLS.values())].rename(columns={v: k for k, v in IS_COLS.items()}).astype(float)
+    if not (is_.index.is_monotonic_increasing and is_.index.is_unique):
+        raise ValueError("Income statement years must be unique and sorted")
+    if is_.isna().any().any():
+        raise ValueError("Income statement has missing values")
+    is_["tax_rate"] = is_["tax"] / is_["ebt"]
+    return is_
+
+
+# SOURCE: FIN6465_MP5_D'Antonio_Caleb.ipynb, code cell 14 (zero-based)
+def flow_series(drivers, key, years):
+    """Driver list (positive magnitudes) -> Series on the forecast years."""
+    vals = np.asarray(drivers[key], dtype=float)
+    if len(vals) != len(years):
+        raise ValueError(f"drivers['{key}'] needs {len(years)} values, got {len(vals)}")
+    if (vals < 0).any():
+        raise ValueError(f"drivers['{key}'] must be positive magnitudes; signs are applied at assembly")
+    return pd.Series(vals, index=years)
+
+
+# SOURCE: FIN6465_MP5_D'Antonio_Caleb.ipynb, code cell 14 (zero-based)
+def build_schedules(is_, opening_bs, drivers, days=DAYS):
+    """Step 2: Week 4 schedules (working capital, PP&E, equity, debt). All flows stored positive."""
+    y = is_.index
+    # Working capital: days and %-of-revenue drivers; other current items held at opening
+    wc = pd.DataFrame(index=y)
+    wc["ar"] = is_["revenue"] * drivers["dso"] / days
+    wc["inventory"] = is_["cogs"] * drivers["dio"] / days
+    wc["other_current_assets"] = opening_bs["other_current_assets"]
+    wc["ap"] = is_["cogs"] * drivers["dpo"] / days
+    wc["deferred_revenue"] = is_["revenue"] * drivers["deferred_pct_revenue"]
+    wc["other_current_liabilities"] = opening_bs["other_current_liabilities"]
+    wc["nwc"] = (wc["ar"] + wc["inventory"] + wc["other_current_assets"]
+                 - wc["ap"] - wc["deferred_revenue"] - wc["other_current_liabilities"])
+    opening_nwc = (opening_bs["ar"] + opening_bs["inventory"] + opening_bs["other_current_assets"]
+                   - opening_bs["ap"] - opening_bs["deferred_revenue"] - opening_bs["other_current_liabilities"])
+    wc["delta_nwc"] = wc["nwc"].diff()
+    wc.iloc[0, wc.columns.get_loc("delta_nwc")] = wc["nwc"].iloc[0] - opening_nwc   # year 1 vs. opening BS
+
+    # PP&E roll-forward: End = Begin + CapEx - D&A (CapEx positive)
+    ppe = pd.DataFrame(index=y)
+    ppe["capex"] = is_["revenue"] * drivers["capex_pct_revenue"]
+    ppe["da"] = is_["da"]
+    ppe["ppe_end"] = opening_bs["ppe_net"] + (ppe["capex"] - ppe["da"]).cumsum()
+    ppe["ppe_begin"] = ppe["ppe_end"].shift(1).fillna(opening_bs["ppe_net"])
+
+    # Equity: retained earnings roll-forward; issuance/repurchases kept in other_equity
+    eq = pd.DataFrame(index=y)
+    eq["net_income"] = is_["net_income"]
+    eq["dividends"] = is_["net_income"] * drivers["payout_ratio"]
+    eq["equity_issued"] = flow_series(drivers, "equity_issued", y)
+    eq["equity_repurchased"] = flow_series(drivers, "equity_repurchased", y)
+    eq["retained_earnings"] = opening_bs["retained_earnings"] + (eq["net_income"] - eq["dividends"]).cumsum()
+    eq["other_equity"] = opening_bs["other_equity"] + (eq["equity_issued"] - eq["equity_repurchased"]).cumsum()
+
+    # Debt roll-forward: End = Begin + Borrowings - Repayments (no non-cash debt adjustments modeled)
+    debt = pd.DataFrame(index=y)
+    debt["borrowings"] = flow_series(drivers, "borrowings", y)
+    debt["repayments"] = flow_series(drivers, "repayments", y)
+    debt["debt_end"] = opening_bs["debt"] + (debt["borrowings"] - debt["repayments"]).cumsum()
+    debt["debt_begin"] = debt["debt_end"].shift(1).fillna(opening_bs["debt"])
+    debt["interest_expense_memo"] = drivers["interest_rate"] * 0.5 * (debt["debt_begin"] + debt["debt_end"])
+    return {"working_capital": wc, "ppe": ppe, "equity": eq, "debt": debt}
+
+
+# SOURCE: FIN6465_MP5_D'Antonio_Caleb.ipynb, code cell 14 (zero-based)
+def build_balance_sheet_ex_cash(sch, opening_bs):
+    """Step 3: balance sheet without cash. Cash is filled in only after the roll-forward."""
+    wc, ppe, eq, debt = sch["working_capital"], sch["ppe"], sch["equity"], sch["debt"]
+    bs = pd.DataFrame(index=wc.index)
+    bs["cash"] = np.nan                                   # placeholder; never solved as a residual
+    for c in ["ar", "inventory", "other_current_assets"]:
+        bs[c] = wc[c]
+    bs["ppe_net"] = ppe["ppe_end"]
+    bs["other_noncurrent_assets"] = opening_bs["other_noncurrent_assets"]
+    for c in ["ap", "deferred_revenue", "other_current_liabilities"]:
+        bs[c] = wc[c]
+    bs["debt"] = debt["debt_end"]
+    bs["other_noncurrent_liabilities"] = opening_bs["other_noncurrent_liabilities"]
+    bs["retained_earnings"] = eq["retained_earnings"]
+    bs["other_equity"] = eq["other_equity"]
+    return bs
+
+
+# SOURCE: FIN6465_MP5_D'Antonio_Caleb.ipynb, code cell 14 (zero-based)
+def build_cfo(is_, sch):
+    """2.2 Indirect method: CFO = NI + D&A + WC_CashImpact + OtherAdj, WC_CashImpact = -dNWC."""
+    cfo = pd.DataFrame(index=is_.index)
+    cfo["net_income"] = is_["net_income"]                 # interest expense stays here (CFO)
+    cfo["da"] = is_["da"]                                 # non-cash add-back (+)
+    cfo["wc_cash_impact"] = -sch["working_capital"]["delta_nwc"]   # assets up = cash out; liabilities up = cash in
+    cfo["other_adj"] = 0.0                                # no labeled reclassifications (no asset sales)
+    cfo["cfo"] = cfo[["net_income", "da", "wc_cash_impact", "other_adj"]].sum(axis=1)
+    return cfo
+
+
+# SOURCE: FIN6465_MP5_D'Antonio_Caleb.ipynb, code cell 14 (zero-based)
+def build_cfi(sch):
+    """2.3 CFI = -CapEx + ProceedsFromSale + OtherInvesting (CapEx stored positive)."""
+    cfi = pd.DataFrame(index=sch["ppe"].index)
+    cfi["capex"] = sch["ppe"]["capex"]                    # positive magnitude
+    cfi["proceeds_from_sale"] = 0.0
+    cfi["other_investing"] = 0.0
+    cfi["cfi"] = -cfi["capex"] + cfi["proceeds_from_sale"] + cfi["other_investing"]
+    return cfi
+
+
+# SOURCE: FIN6465_MP5_D'Antonio_Caleb.ipynb, code cell 14 (zero-based)
+def build_cff(sch, atol=ATOL):
+    """2.4 CFF from gross flows; dividends here (interest stays in CFO). Checks the debt roll-forward."""
+    debt, eq = sch["debt"], sch["equity"]
+    delta_debt = debt["debt_end"] - debt["debt_begin"]
+    gap = (delta_debt - (debt["borrowings"] - debt["repayments"])).abs()
+    if (gap >= atol).any():
+        raise ValueError(f"Debt roll-forward does not reconcile:\n{gap[gap >= atol]}")
+    cff = pd.DataFrame(index=debt.index)
+    cff["borrowings"] = debt["borrowings"]
+    cff["repayments"] = debt["repayments"]                # positive magnitude
+    cff["equity_issued"] = eq["equity_issued"]
+    cff["equity_repurchased"] = eq["equity_repurchased"]  # positive magnitude
+    cff["dividends"] = eq["dividends"]                    # positive magnitude
+    cff["other_financing"] = 0.0
+    cff["cff"] = (cff["borrowings"] - cff["repayments"] + cff["equity_issued"]
+                  - cff["equity_repurchased"] - cff["dividends"] + cff["other_financing"])
+    return cff
+
+
+# SOURCE: FIN6465_MP5_D'Antonio_Caleb.ipynb, code cell 14 (zero-based)
+def assemble_cash(cfo, cfi, cff, opening_cash, other_cash=0.0):
+    """2.5 dCash = CFO + CFI + CFF + OtherCash; Cash_t = Cash_{t-1} + dCash_t (cumulative sum)."""
+    cf = pd.concat([cfo, cfi, cff], axis=1)
+    cf["other_cash"] = other_cash                         # no FX effect modeled
+    cf["net_change_in_cash"] = cf["cfo"] + cf["cfi"] + cf["cff"] + cf["other_cash"]
+    cf["cash_end"] = opening_cash + cf["net_change_in_cash"].cumsum()
+    cf["cash_begin"] = cf["cash_end"].shift(1).fillna(opening_cash)
+    cols = ["net_income", "da", "wc_cash_impact", "other_adj", "cfo",
+            "capex", "proceeds_from_sale", "other_investing", "cfi",
+            "borrowings", "repayments", "equity_issued", "equity_repurchased", "dividends", "other_financing", "cff",
+            "other_cash", "net_change_in_cash", "cash_begin", "cash_end"]
+    return cf[cols]
+
+
+# SOURCE: FIN6465_MP5_D'Antonio_Caleb.ipynb, code cell 14 (zero-based)
+def build_balance_sheet(bs_ex_cash, cash_flow):
+    """2.5 Insert rolled cash, then compute totals and BalanceError (no plug)."""
+    bs = bs_ex_cash.copy()
+    bs["cash"] = cash_flow["cash_end"]
+    bs["total_assets"] = bs[["cash"] + BS_ASSETS_EX_CASH].sum(axis=1)
+    bs["total_liabilities"] = bs[BS_LIABILITIES].sum(axis=1)
+    bs["total_equity"] = bs[BS_EQUITY].sum(axis=1)
+    bs["balance_error"] = bs["total_assets"] - bs["total_liabilities"] - bs["total_equity"]
+    return bs
+
+
+# SOURCE: FIN6465_MP5_D'Antonio_Caleb.ipynb, code cell 16 (zero-based)
+CF_REQUIRED = ["cfo", "cfi", "cff"]
+
+
+# SOURCE: FIN6465_MP5_D'Antonio_Caleb.ipynb, code cell 16 (zero-based)
+def check_year_index(tables):
+    """Every table must share one unique, sorted fiscal-year index."""
+    ref = None
+    for name, df in tables.items():
+        idx = df.index
+        if not (idx.is_unique and idx.is_monotonic_increasing):
+            raise ValueError(f"{name}: year index must be unique and sorted, got {list(idx)}")
+        if ref is None:
+            ref_name, ref = name, idx
+        elif not idx.equals(ref):
+            raise ValueError(f"Index mismatch: {name} {list(idx)} vs. {ref_name} {list(ref)}")
+    return True
+
+
+# SOURCE: FIN6465_MP5_D'Antonio_Caleb.ipynb, code cell 16 (zero-based)
+def build_integrity(cash_flow, balance_sheet, opening_cash, atol=ATOL, tables=None):
+    """2.6 Period-by-period tie-outs. Errors are in model units (USD millions)."""
+    # No-NaN guard: a missing CFO/CFI/CFF value would silently break the cash roll
+    nan_cols = [c for c in CF_REQUIRED if cash_flow[c].isna().any()]
+    if nan_cols:
+        bad = cash_flow.index[cash_flow[nan_cols].isna().any(axis=1)].tolist()
+        raise ValueError(f"Missing values in {nan_cols} for years {bad}")
+    check_year_index(tables or {"cash_flow": cash_flow, "balance_sheet": balance_sheet})
+
+    cash_prior = cash_flow["cash_end"].shift(1).fillna(opening_cash)   # Cash_{t-1}; year 1 = opening cash
+    integ = pd.DataFrame(index=cash_flow.index)
+    integ["cf_identity_error"] = cash_flow["net_change_in_cash"] - (
+        cash_flow["cfo"] + cash_flow["cfi"] + cash_flow["cff"] + cash_flow["other_cash"])
+    integ["cash_roll_error"] = cash_flow["cash_end"] - (cash_prior + cash_flow["net_change_in_cash"])
+    integ["cash_bs_tie_error"] = cash_flow["cash_end"] - balance_sheet["cash"]
+    integ["balance_error"] = balance_sheet["balance_error"]
+    integ["Flag_CashMismatch"] = (integ["cf_identity_error"].abs() >= atol) | (integ["cash_bs_tie_error"].abs() >= atol)
+    integ["Flag_CashRollError"] = integ["cash_roll_error"].abs() >= atol
+    integ["Flag_BSNotClosing"] = integ["balance_error"].abs() >= atol
+    return integ
+
+
+# SOURCE: FIN6465_MP5_D'Antonio_Caleb.ipynb, code cell 19 (zero-based)
+def build_fcf(is_, sch, cash_flow):
+    """2.7 FCFF = EBIT(1 - tax rate) + D&A - CapEx - dOWC; FCFE proxy = FCFF + net borrowing (before dividends)."""
+    fcf = pd.DataFrame(index=is_.index)
+    fcf["ebit"] = is_["ebit"]
+    fcf["tax_rate"] = is_["tax_rate"]                       # tax / EBT from Week 3
+    fcf["nopat"] = fcf["ebit"] * (1 - fcf["tax_rate"])
+    fcf["da"] = is_["da"]
+    fcf["capex"] = sch["ppe"]["capex"]                      # gross CapEx, positive magnitude
+    fcf["delta_owc"] = sch["working_capital"]["delta_nwc"]  # same dNWC that drives CFO
+    fcf["fcff"] = fcf["nopat"] + fcf["da"] - fcf["capex"] - fcf["delta_owc"]
+    fcf["net_borrowing"] = cash_flow["borrowings"] - cash_flow["repayments"]
+    fcf["fcfe_proxy"] = fcf["fcff"] + fcf["net_borrowing"]
+    return fcf
+
+
+# SOURCE: FIN6465_MP5_D'Antonio_Caleb.ipynb, code cell 21 (zero-based)
+def run_three_statement_model(is_forecast, opening_bs, drivers, atol=ATOL, fail_fast=True, scenario=None):
+    """One-run entry point: IS -> schedules -> BS ex-cash -> CFO/CFI/CFF -> cash roll -> full BS -> integrity."""
+    check_opening_balance(opening_bs, atol)                         # opening BS must balance first
+    is_ = prepare_income_statement(is_forecast)                     # 1. income statement
+    sch = build_schedules_split(is_, opening_bs, drivers)           # 2. schedules (D&A split; Sophia)
+    bs_ex_cash = build_balance_sheet_ex_cash_split(sch, opening_bs) # 3. balance sheet ex-cash
+    cfo, cfi, cff = build_cfo(is_, sch), build_cfi(sch), build_cff(sch, atol)   # 4. CFO, CFI, CFF
+    opening_cash = float(opening_bs["cash"])
+    cash_flow = assemble_cash(cfo, cfi, cff, opening_cash)          # 5. cash roll-forward
+    balance_sheet = build_balance_sheet(bs_ex_cash, cash_flow)      # 6. full balance sheet
+    tables = {"income_statement": is_, "cash_flow": cash_flow, "balance_sheet": balance_sheet,
+              **{f"schedule_{k}": v for k, v in sch.items()}}
+    integrity = build_integrity(cash_flow, balance_sheet, opening_cash, atol, tables)   # 7. diagnostics
+    fcf = build_fcf(is_, sch, cash_flow)
+
+    flags = integrity.filter(like="Flag_")
+    if fail_fast and flags.any().any():
+        bad = flags[flags.any(axis=1)]
+        raise ValueError(f"Integrity check failed (atol={atol}):\n{integrity.loc[bad.index]}")
+
+    metadata = {"scenario": scenario or SCENARIO, "units": UNITS, "tolerance_atol": atol,
+                "beginning_cash": opening_cash,
+                "beginning_cash_definition": f"Cash and short-term investments, FY{int(opening_bs.name)} fiscal Q4 balance sheet",
+                "opening_balance_year": int(opening_bs.name),
+                "forecast_years": [int(y) for y in is_.index],
+                "drivers": {k: ({str(a): float(b) for a, b in v.items()} if isinstance(v, dict)   # Sophia: schedule driver
+                                else list(map(float, v)) if isinstance(v, (list, tuple, np.ndarray)) else float(v))
+                            for k, v in drivers.items()},
+                "sign_convention": "inflows +, outflows -; CapEx, repayments, repurchases, dividends stored positive",
+                "interest_dividend_classification": "interest paid in CFO (inside net income); dividends in CFF",
+                "max_abs_errors": {c: float(integrity[c].abs().max()) for c in
+                                   ["cf_identity_error", "cash_roll_error", "cash_bs_tie_error", "balance_error"]}}
+    return {"cash_flow": cash_flow, "balance_sheet": balance_sheet, "integrity": integrity, "fcf": fcf,
+            "schedules": sch, "metadata": metadata}
+
+# ADDED (Sophia): depreciation / amortization split -------------------------------------
+def split_opening_intangibles(opening, intangibles=None):
+    """Carve intangibles out of other_noncurrent_assets so amortization has its own balance.
+
+    Total assets are unchanged (intangibles + other_noncurrent_assets = the original line),
+    so the opening balance check is unaffected. Never plugs anything.
+    """
+    out = opening.copy()
+    if intangibles is None:
+        memo = out.get("memo_intangibles", np.nan)
+        intangibles = float(memo) if pd.notna(memo) else OPENING_INTANGIBLES_FALLBACK
+    if not 0 <= intangibles <= out["other_noncurrent_assets"]:
+        raise ValueError(f"Intangibles {intangibles} outside [0, other_noncurrent_assets]")
+    out["intangibles"] = intangibles
+    out["other_noncurrent_assets"] = out["other_noncurrent_assets"] - intangibles
+    return out
+
+
+def apply_da_split(is_, sch, opening_bs, drivers):
+    """Replace the combined-D&A PP&E roll with separate depreciation and amortization schedules.
+
+    Amortization_t = 10-K estimated amortization for year t (fallback: share x D&A_t),
+                     capped at intangibles_begin_t               (intangibles never go negative)
+    Depreciation_t = D&A_t - Amortization_t                    (D&A total still ties to the income statement)
+    PP&E_t         = PP&E_{t-1} + CapEx_t - Depreciation_t
+    Intangibles_t  = Intangibles_{t-1} - Amortization_t        (no acquisitions modeled)
+    """
+    share = float(drivers.get("amortization_share_of_da", AMORT_SHARE_OF_DA))
+    if not 0 <= share <= 1:
+        raise ValueError("amortization_share_of_da must be between 0 and 1")
+    schedule = {int(k): float(v) for k, v in drivers.get("amortization_schedule", AMORTIZATION_SCHEDULE_10K).items()}
+    y = is_.index
+    da = is_["da"].astype(float)
+    capex = sch["ppe"]["capex"]
+    intang = pd.DataFrame(index=y, columns=["intangibles_begin", "amortization", "intangibles_end",
+                                            "amortization_capped"], dtype=float)
+    ppe = pd.DataFrame(index=y, columns=["ppe_begin", "capex", "depreciation", "ppe_end", "dep_rate"], dtype=float)
+    ib, pb = float(opening_bs["intangibles"]), float(opening_bs["ppe_net"])
+    for yr in y:
+        target = schedule.get(int(yr), share * da[yr])
+        amort = min(target, ib)
+        dep = da[yr] - amort
+        if dep < 0:
+            raise ValueError(f"FY{yr}: amortization {amort:.3f} exceeds total D&A {da[yr]:.3f}")
+        intang.loc[yr] = [ib, amort, ib - amort, float(amort < target)]
+        ppe.loc[yr] = [pb, capex[yr], dep, pb + capex[yr] - dep, dep / pb]
+        ib, pb = ib - amort, pb + capex[yr] - dep
+    intang["amortization_capped"] = intang["amortization_capped"].astype(bool)
+    ppe["da"] = da                                   # kept for build_cfo / build_fcf compatibility
+    sch = dict(sch, ppe=ppe, intangibles=intang)
+    return sch
+
+
+def build_schedules_split(is_, opening_bs, drivers):
+    """MP5 build_schedules (unchanged) followed by the D&A split."""
+    return apply_da_split(is_, build_schedules(is_, opening_bs, drivers), opening_bs, drivers)
+
+
+def build_balance_sheet_ex_cash_split(sch, opening_bs):
+    """MP5 build_balance_sheet_ex_cash plus the intangibles line, in BS_ASSETS_EX_CASH order."""
+    bs = build_balance_sheet_ex_cash(sch, opening_bs)
+    bs["intangibles"] = sch["intangibles"]["intangibles_end"]
+    order = ["cash"] + BS_ASSETS_EX_CASH + BS_LIABILITIES + BS_EQUITY
+    return bs[order]
+
+
+# Consolidation layer: connects existing exports/functions without changing economics.
+def read_year_table(path):
+    table = pd.read_csv(path, index_col=0)
+    # CHANGED (Sophia): accept "FY2025A" style and plain "2026" year labels
+    table.index = table.index.astype(str).str.extract(r'(?:FY)?(\d{4})', expand=False).astype(int)
+    table.index.name = 'fiscal_year'
+    if not table.index.is_unique or not table.index.is_monotonic_increasing:
+        raise ValueError(f'{path.name}: years must be unique and sorted')
+    return table
+
+
+def diagnostic_assembly(forecast, opening, drivers):
+    """Continue past a recorded opening error to reveal its propagation; never repair it."""
+    income = prepare_income_statement(forecast)
+    schedules = build_schedules_split(income, opening, drivers)
+    ex_cash = build_balance_sheet_ex_cash_split(schedules, opening)
+    cash = assemble_cash(build_cfo(income, schedules), build_cfi(schedules),
+                         build_cff(schedules), float(opening['cash']))
+    balance = build_balance_sheet(ex_cash, cash)
+    integrity = build_integrity(cash, balance, float(opening['cash']),
+                               tables={'income': income, 'cash': cash, 'balance': balance})
+    return {'income_statement': forecast, 'cash_flow': cash, 'balance_sheet': balance,
+            'integrity': integrity, 'fcf': build_fcf(income, schedules, cash),
+            'schedules': schedules}
+
+
+def execute(args):
+    run_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '_' + uuid.uuid4().hex[:8]
+    output = args.output / run_id
+    output.mkdir(parents=True, exist_ok=False)
+    metadata = {'run_id': run_id, 'source_commit': SOURCE_COMMIT,
+                'mode': args.mode, 'units': UNITS, 'tolerance': ATOL,
+                'started_utc': datetime.now(timezone.utc).isoformat(),
+                'status': 'running', 'inputs': [], 'cases': {},
+                'forecast_policy': 'Use committed Aman MP3 CSV unchanged, including its rounding.',
+                'opening_policy': 'Use committed Sophia MP4 FY2025 row unchanged; never plug residual.',
+                'valuation_policy': 'MP1 illustrative DCF retained separately; no investment valuation asserted.',
+                'runtime': {'python': sys.version.split()[0], 'numpy': np.__version__, 'pandas': pd.__version__}}
+    checks, summary, long_frames, comparisons = [], [], [], []
+
+    def check(case, name, status, detail, severity='hard'):
+        checks.append(dict(run_id=run_id, case=case, check=name, severity=severity,
+                           status=status, detail=str(detail)))
+
+    try:
+        paths = sorted(p for p in args.source.iterdir() if p.is_file())
+        metadata['inputs'] = [{'file': p.name, 'sha256': hashlib.sha256(p.read_bytes()).hexdigest()}
+                              for p in paths]
+        for missing in ['FIN6465_MP3_Parra_Sophia_forecast.csv',
+                        "FIN6465_MP3_D'Antonio_Caleb_forecast.csv",
+                        "FIN6465_MP4_D'Antonio_Caleb_balance_sheet_full.csv"]:
+            check('source_audit', 'original_dependency', 'PASS' if (args.source/missing).exists() else 'FAIL', missing)
+        check('source_audit', 'historical_quarter_checks', 'NOT_RUN',
+              'MP2 helpers retained, but raw quarterly caches are not committed.')
+        forecast_path = args.source/'FIN6465_MP3_Vyas_Aman_forecast.csv'
+        if not forecast_path.exists():   # CHANGED (Sophia): same numbers, saved by an earlier run
+            forecast_path = args.source/'income_statement_input.csv'
+        metadata['forecast_file'] = forecast_path.name
+        forecast = read_year_table(forecast_path).loc[2026:2030]
+        opening_table = read_year_table(args.source/'FIN6465_MP4_Parra_Sophia_balance_sheet.csv')
+        opening = split_opening_intangibles(opening_table.loc[2025])   # CHANGED (Sophia)
+        required_opening = ['cash'] + BS_ASSETS_EX_CASH + BS_LIABILITIES + BS_EQUITY
+        if not np.isfinite(forecast[LINES].to_numpy(dtype=float)).all():
+            raise ValueError('Nonfinite forecast input')
+        if not np.isfinite(opening[required_opening].to_numpy(dtype=float)).all():
+            raise ValueError('Nonfinite opening balance input')
+        forecast.to_csv(output/'income_statement_input.csv')
+        opening.to_frame('value').to_csv(output/'opening_balance_input.csv')
+        try:
+            opening_gap = check_opening_balance(opening)
+            check('input', 'opening_balance', 'PASS', opening_gap)
+        except ValueError as exc:
+            check('input', 'opening_balance', 'FAIL', exc)
+        income_residuals = pd.DataFrame({
+            'gross_profit': forecast.revenue - forecast.cogs - forecast.gross_profit,
+            'ebit': forecast.gross_profit - forecast.sga - forecast.rnd - forecast.other_opex - forecast.ebit,
+            'ebitda': forecast.ebit + forecast.da - forecast.ebitda,
+            'ebt': forecast.ebit - forecast.net_interest + forecast.other_nonop - forecast.ebt,
+            'net_income': forecast.ebt - forecast.tax - forecast.net_income})
+        income_residuals.to_csv(output/'income_identity_residuals.csv')
+        for col in income_residuals:
+            residual = float(income_residuals[col].abs().max())
+            check('input', f'income_identity_{col}', 'PASS' if residual < ATOL else 'FAIL',
+                  f'max residual {residual:.9f} million; source CSV rounded to 2 decimals')
+        mp4_drivers = dict(DRIVERS, dso=DSO, dio=DIO, dpo=DPO,
+                           deferred_pct_revenue=DEFERRED_PCT_REVENUE,
+                           capex_pct_revenue=CAPEX_PCT_REVENUE,
+                           payout_ratio=PAYOUT_RATIO, interest_rate=INTEREST_RATE,
+                           amortization_schedule=AMORTIZATION_SCHEDULE_10K)
+        cases = {'mp4_drivers': mp4_drivers, 'mp5_drivers': dict(DRIVERS),
+                 'mp5_dso_plus_10': dict(DRIVERS, dso=DRIVERS['dso'] + 10)}
+        for case, drivers in cases.items():
+            metadata['cases'][case] = {'drivers': drivers, 'status': 'running'}
+            try:
+                if args.mode == 'strict':
+                    result = run_three_statement_model(forecast, opening, drivers, scenario=case)
+                    result['income_statement'] = forecast
+                else:
+                    result = diagnostic_assembly(forecast, opening, drivers)
+                tables = {key: result[key] for key in ['income_statement', 'cash_flow', 'balance_sheet', 'integrity', 'fcf']}
+                tables.update({f'schedule_{key}': value for key, value in result['schedules'].items()})
+                case_dir = output/case
+                case_dir.mkdir()
+                for name, table in tables.items():
+                    table.to_csv(case_dir/f'{name}.csv')
+                    if name != 'integrity':
+                        long = table.rename_axis('fiscal_year').reset_index().melt(id_vars='fiscal_year', var_name='metric')
+                        long['units'] = np.where(long['metric'].eq('tax_rate'), 'decimal ratio', UNITS)
+                        long_frames.append(long.assign(run_id=run_id, case=case, table=name,
+                                                       validation_status='FAILED_DIAGNOSTIC'))
+                for name in ['cf_identity_error', 'cash_roll_error', 'cash_bs_tie_error', 'balance_error']:
+                    residual = float(result['integrity'][name].abs().max())
+                    check(case, name, 'PASS' if residual < ATOL else 'FAIL', f'{residual:.9f} million')
+                cash, bs, fcf = result['cash_flow'], result['balance_sheet'], result['fcf']
+                check(case, 'nonnegative_cash', 'PASS' if cash.cash_end.min() >= 0 else 'FAIL',
+                      f'minimum cash {cash.cash_end.min():.6f} million')
+                check(case, 'nonnegative_ppe', 'PASS' if bs.ppe_net.min() >= 0 else 'FAIL',
+                      f'minimum PP&E {bs.ppe_net.min():.6f} million')
+                check(case, 'nonnegative_intangibles', 'PASS' if bs.intangibles.min() >= -ATOL else 'FAIL',
+                      f'minimum intangibles {bs.intangibles.min():.6f} million')
+                check(case, 'revolver_rule', 'FAIL', 'No automatic revolver draws/repayments in committed model.')
+                check(case, 'interest_feedback', 'FAIL', 'Debt interest is memo-only; income forecast remains fixed.')
+                sp_ppe, sp_int = result['schedules']['ppe'], result['schedules']['intangibles']
+                split_gap = float((sp_ppe.depreciation + sp_int.amortization - result['income_statement'].da).abs().max())
+                check(case, 'depreciation_amortization_split', 'PASS' if split_gap < ATOL else 'FAIL',
+                      f'depreciation + amortization vs. income-statement D&A, max gap {split_gap:.9f} million')
+                int_prior = sp_int.intangibles_end.shift(1).fillna(opening.intangibles)
+                ppe_prior = sp_ppe.ppe_end.shift(1).fillna(opening.ppe_net)
+                for name, residual in {
+                    'intangibles_roll': sp_int.intangibles_end - int_prior + sp_int.amortization,
+                    'ppe_roll': sp_ppe.ppe_end - ppe_prior - sp_ppe.capex + sp_ppe.depreciation}.items():
+                    maximum = float(residual.abs().max())
+                    check(case, name, 'PASS' if maximum < ATOL else 'FAIL', maximum)
+                capped = [int(y) for y in sp_int.index[sp_int.amortization_capped]]
+                check(case, 'amortization_cap', 'WARN' if capped else 'PASS',
+                      (f'Opening intangibles fully amortized; remaining D&A charged to PP&E in FY{capped}. '
+                       'The MP3 D&A keeps growing with revenue, which implies acquisitions not modeled here.')
+                      if capped else 'amortization within opening intangibles', 'soft')
+                debt = result['schedules']['debt']
+                eq = result['schedules']['equity']
+                re_prior = eq.retained_earnings.shift(1).fillna(opening.retained_earnings)
+                for name, residual in {
+                    'debt_roll': debt.debt_end-debt.debt_begin-debt.borrowings+debt.repayments,
+                    'retained_earnings_roll': eq.retained_earnings-re_prior-eq.net_income+eq.dividends}.items():
+                    maximum = float(residual.abs().max())
+                    check(case, name, 'PASS' if maximum < ATOL else 'FAIL', maximum)
+                for year in forecast.index:
+                    summary.append({'run_id': run_id, 'case': case, 'fiscal_year': year,
+                                    'revenue': forecast.loc[year, 'revenue'],
+                                    'net_income': forecast.loc[year, 'net_income'],
+                                    'cfo': cash.loc[year, 'cfo'], 'capex': cash.loc[year, 'capex'],
+                                    'cash_end': cash.loc[year, 'cash_end'], 'fcff': fcf.loc[year, 'fcff'],
+                                    'ppe_net': bs.loc[year, 'ppe_net'],
+                                    'balance_error': bs.loc[year, 'balance_error']})
+                old_name = {'mp4_drivers': 'FIN6465_MP4_Parra_Sophia_balance_sheet.csv',
+                            'mp5_drivers': "FIN6465_MP5_D'Antonio_Caleb_balance_sheet.csv"}.get(case)
+                if old_name and not (args.source/old_name).exists():   # CHANGED (Sophia): optional comparison
+                    check(case, 'weekly_output_comparison', 'NOT_RUN', f'{old_name} not in source folder', 'soft')
+                elif old_name:
+                    old = read_year_table(args.source/old_name).loc[forecast.index]
+                    for metric in ['cash', 'ar', 'inventory', 'ppe_net', 'retained_earnings']:
+                        for year in forecast.index:
+                            comparisons.append({'case': case, 'fiscal_year': year, 'metric': metric,
+                                                'committed_weekly_output': old.loc[year, metric],
+                                                'common_forecast_output': bs.loc[year, metric],
+                                                'difference': bs.loc[year, metric]-old.loc[year, metric]})
+                metadata['cases'][case]['status'] = 'failed_diagnostic_outputs_saved'
+            except Exception as exc:
+                metadata['cases'][case].update(status='failed', error=f'{type(exc).__name__}: {exc}')
+                check(case, 'execution', 'FAIL', f'{type(exc).__name__}: {exc}')
+        # Retain the original MP1 example separately to avoid implying it values PWR.
+        demo = enterprise_value_dcf([120, 130, 140, 150, 160], 0.085, 0.025)
+        (output/'mp1_illustrative_dcf.json').write_text(json.dumps({
+            'label': 'Original classroom example; NOT a PWR valuation', 'units': 'USD thousands',
+            'cash_flows': [120, 130, 140, 150, 160], 'discount_rate': 0.085,
+            'terminal_growth': 0.025, 'results': demo}, indent=2)+'\n')
+        metadata['status'] = 'failed_diagnostics' if any(c['status']=='FAIL' for c in checks) else 'passed'
+    except Exception as exc:
+        metadata.update(status='failed', error=f'{type(exc).__name__}: {exc}')
+        check('run', 'execution', 'FAIL', metadata['error'])
+    finally:
+        metadata['finished_utc'] = datetime.now(timezone.utc).isoformat()
+        pd.DataFrame(checks).to_csv(output/'diagnostics.csv', index=False)
+        if long_frames:
+            pd.concat(long_frames, ignore_index=True).to_csv(output/'results_long.csv', index=False)
+        if comparisons:
+            pd.DataFrame(comparisons).to_csv(output/'weekly_output_comparison.csv', index=False)
+        if summary:
+            table = pd.DataFrame(summary)
+            table.to_csv(output/'comparison.csv', index=False)
+        (output/'run_metadata.json').write_text(json.dumps(metadata, indent=2)+'\n')
+        lines = ['# Consolidated model diagnostic run', '', f'Run: `{run_id}`',
+                 f'Status: **{metadata["status"]}**. Mode: `{args.mode}`. Units: USD millions.', '',
+                 'These are diagnostic outputs with known input and model failures, not validated forecasts.', '',
+                 'The exact committed MP3 forecast is used in each case. MP4/MP5 drivers are kept separate.',
+                 'MP4 schedules are expressed through the common MP5 builders; forecast cash is rolled, never plugged.', '',
+                 '| Case | Year | Revenue | Net income | Ending cash | FCFF | BS residual |',
+                 '|---|---:|---:|---:|---:|---:|---:|']
+        for row in summary:
+            lines.append(f'| {row["case"]} | {row["fiscal_year"]} | {row["revenue"]:,.2f} | {row["net_income"]:,.2f} | {row["cash_end"]:,.2f} | {row["fcff"]:,.2f} | {row["balance_error"]:.6f} |')
+        lines += ['', '## Failures and warnings', '']
+        for item in checks:
+            if item['status'] != 'PASS':
+                lines.append(f'- **{item["status"]} — {item["case"]}/{item["check"]}:** {item["detail"]}')
+        lines += ['', '## Next conversion steps', '',
+                  '1. Restore full-precision opening data and regenerate MP3 from its documented assumptions; do not repair residuals with plugs.',
+                  '2. Choose one MP4/MP5 driver set; retain the other as a sensitivity with a documented rationale.',
+                  '3. D&A is now split (depreciation -> PP&E, amortization -> intangibles); still reconcile shareholder versus consolidated net income.',
+                  '4. Add financing policy and interest feedback; then rerun the same income → schedules → cash-flow chain.',
+                  '5. Connect validated FCFF to a sourced valuation, three final scenarios, exhibits, and memo.',
+                  '6. The retained MP5 fcfe_proxy is a classroom proxy (FCFF + net borrowing), not conventional FCFE.',
+                  '', 'Original notebooks are preserved in source_snapshot. The current script does not recreate missing raw data or claim filing verification.']
+        (output/'SUMMARY.md').write_text('\n'.join(lines)+'\n')
+        print(f'Run status: {metadata["status"]}\nOutputs: {output}')
+        if summary:
+            print(pd.DataFrame(summary)[['case','fiscal_year','revenue','cash_end','fcff','balance_error']].to_string(index=False))
+    return 0 if metadata['status']=='passed' else 2
+
+
+def main():
+    base = Path(__file__).resolve().parent
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--source', type=Path, default=base/'source_snapshot')
+    parser.add_argument('--output', type=Path, default=base/'outputs')
+    parser.add_argument('--mode', choices=['diagnostic', 'strict'], default='diagnostic')
+    return execute(parser.parse_args())
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
